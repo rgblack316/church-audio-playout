@@ -369,6 +369,18 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether a pad could start now (output works, pad exists and holds a song).
+    pub fn check_playable(&self, bank: Bank, pad: usize) -> Result<(), String> {
+        if !lock(&self.status).ok {
+            return Err("Audio output is not available".into());
+        }
+        match lock(&self.mixer).bank(bank).get(pad) {
+            None => Err("No such pad".into()),
+            Some(p) if p.decoded.is_none() => Err("That pad is empty".into()),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Start a pad from the beginning. With overlap off, every other pad is stopped first.
     pub fn play(&self, bank: Bank, pad: usize) -> Result<(), String> {
         if !lock(&self.status).ok {

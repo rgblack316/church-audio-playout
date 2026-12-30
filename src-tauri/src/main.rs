@@ -74,6 +74,9 @@ struct Settings {
     /// "Local songbook = Name in Sanctuary Screens", one per line.
     #[serde(default)]
     hook_songbook_map: String,
+    /// Seconds to wait after showing a hymn on the display before its audio starts (0 = no wait).
+    #[serde(default = "default_hook_delay")]
+    hook_delay_secs: f32,
     /// Chosen audio output device (None = the Windows default).
     #[serde(default)]
     audio_device: Option<String>,
@@ -102,6 +105,12 @@ fn song_of(track: &Track) -> Option<hook::Song> {
 /// Song info by pad, for the Sanctuary Screens hook.
 struct PadSongs(Mutex<std::collections::HashMap<hook::PadKey, hook::Song>>);
 
+/// Pads waiting out the display delay: key -> (when it was pressed, delay in seconds, which press).
+struct PendingPads(Mutex<std::collections::HashMap<hook::PadKey, (std::time::Instant, f32, u64)>>);
+
+/// Pads whose hymn was already sent ahead of playback, so the watcher must not send it again.
+struct PreSent(Mutex<std::collections::HashSet<hook::PadKey>>);
+
 fn set_pad_song(app: &AppHandle, bank: Bank, pad: usize, song: Option<hook::Song>) {
     let songs = app.state::<PadSongs>();
     let mut map = songs.0.lock().unwrap();
@@ -114,6 +123,10 @@ fn set_pad_song(app: &AppHandle, bank: Bank, pad: usize, song: Option<hook::Song
             map.remove(&key);
         }
     }
+}
+
+fn default_hook_delay() -> f32 {
+    3.0
 }
 
 fn default_fav_rows() -> usize {
@@ -164,6 +177,7 @@ impl Default for Settings {
             hook_token: String::new(),
             hook_clear_on_end: true,
             hook_songbook_map: String::new(),
+            hook_delay_secs: default_hook_delay(),
             auto_level: true,
             record_format: default_record_format(),
             level_smooth: true,
@@ -462,24 +476,130 @@ fn load_pad(
     Ok(())
 }
 
+/// Song info for a pad; favorites saved before the display feature are looked up in the library.
+fn song_for_pad(app: &AppHandle, key: hook::PadKey) -> Option<hook::Song> {
+    if let Some(song) = app.state::<PadSongs>().0.lock().unwrap().get(&key) {
+        return Some(song.clone());
+    }
+    if !key.0 {
+        return None;
+    }
+    let shared = app.state::<Shared>();
+    let state = shared.lock().unwrap();
+    let song = state
+        .settings
+        .favorites
+        .get(key.1)
+        .and_then(|f| f.as_ref())
+        .and_then(|f| state.library.tracks.iter().find(|t| t.path == f.path))
+        .and_then(song_of);
+    drop(state);
+    if let Some(song) = &song {
+        app.state::<PadSongs>().0.lock().unwrap().insert(key, song.clone());
+    }
+    song
+}
+
+/// Start a pad. With the display connection on and a delay set, a pad with song details first shows
+/// the hymn, then starts after the delay; pressing the pad again during the wait cancels it.
 #[tauri::command]
-fn play_pad(engine: State<'_, Engine>, bank: Bank, pad: usize) -> Result<(), String> {
-    engine.play(bank, pad)
+fn play_pad(app: AppHandle, engine: State<'_, Engine>, hook: State<'_, hook::Hook>, bank: Bank, pad: usize) -> Result<(), String> {
+    let key = (bank == Bank::Fav, pad);
+    let pending = app.state::<PendingPads>();
+    if pending.0.lock().unwrap().remove(&key).is_some() {
+        app.state::<PreSent>().0.lock().unwrap().remove(&key);
+        return Ok(()); // second press: cancel
+    }
+    let (enabled, url, token, delay, map) = {
+        let shared = app.state::<Shared>();
+        let mut state = shared.lock().unwrap();
+        ensure_init(&app, &mut state);
+        let s = &state.settings;
+        (s.hook_enabled, s.hook_url.clone(), s.hook_token.clone(), s.hook_delay_secs, s.hook_songbook_map.clone())
+    };
+    let song = if enabled && delay >= 0.1 && !token.is_empty() { song_for_pad(&app, key) } else { None };
+    let (Some(mut song), Ok(url)) = (song, hook::endpoint(&url)) else {
+        return engine.play(bank, pad); // no display connection or no song details: start right away
+    };
+    // Check the pad can play before announcing it.
+    engine.check_playable(bank, pad)?;
+    song.songbook = hook::map_songbook(&map, &song.songbook);
+    app.state::<PreSent>().0.lock().unwrap().insert(key);
+    hook.send(hook::Job { url, token, body: hook::hymn_body(&song), label: "hymn" });
+    static PRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let press = PRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pending.0.lock().unwrap().insert(key, (std::time::Instant::now(), delay, press));
+    let app2 = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let due = {
+            let pending = app2.state::<PendingPads>();
+            let mut map = pending.0.lock().unwrap();
+            match map.get(&key) {
+                Some(&(at, d, id)) if id == press => {
+                    if at.elapsed().as_secs_f32() >= d {
+                        map.remove(&key);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => return, // cancelled or replaced
+            }
+        };
+        if due {
+            if app2.state::<Engine>().play(bank, pad).is_err() {
+                app2.state::<PreSent>().0.lock().unwrap().remove(&key);
+            }
+            return;
+        }
+    });
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct PendingPad {
+    fav: bool,
+    index: usize,
+    remaining_secs: f32,
+}
+
+/// Pads that are waiting out the display delay.
+#[tauri::command]
+fn get_pending(pending: State<'_, PendingPads>) -> Vec<PendingPad> {
+    pending
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, (at, d, _))| PendingPad { fav: k.0, index: k.1, remaining_secs: (d - at.elapsed().as_secs_f32()).max(0.0) })
+        .collect()
+}
+
+/// Forget pads that were waiting to start (stop, fade or clear was pressed).
+fn cancel_pending(app: &AppHandle) {
+    app.state::<PendingPads>().0.lock().unwrap().clear();
+    app.state::<PreSent>().0.lock().unwrap().clear();
 }
 
 #[tauri::command]
-fn stop_pad(engine: State<'_, Engine>, bank: Bank, pad: usize) {
+fn stop_pad(app: AppHandle, engine: State<'_, Engine>, bank: Bank, pad: usize) {
+    let key = (bank == Bank::Fav, pad);
+    app.state::<PendingPads>().0.lock().unwrap().remove(&key);
+    app.state::<PreSent>().0.lock().unwrap().remove(&key);
     engine.stop(bank, pad)
 }
 
 #[tauri::command]
-fn stop_all(engine: State<'_, Engine>) {
+fn stop_all(app: AppHandle, engine: State<'_, Engine>) {
+    cancel_pending(&app);
     engine.stop_all()
 }
 
 /// Fade everything that is playing out over the configured time, then stop it.
 #[tauri::command]
 fn fade_all(app: AppHandle, shared: State<'_, Shared>, engine: State<'_, Engine>) {
+    cancel_pending(&app);
     let secs = {
         let mut state = shared.lock().unwrap();
         ensure_init(&app, &mut state);
@@ -835,6 +955,7 @@ struct HookSettings {
     has_token: bool,
     clear_on_end: bool,
     songbook_map: String,
+    delay_secs: f32,
 }
 
 #[tauri::command]
@@ -848,6 +969,7 @@ fn get_hook_settings(app: AppHandle, shared: State<'_, Shared>) -> HookSettings 
         has_token: !s.hook_token.is_empty(),
         clear_on_end: s.hook_clear_on_end,
         songbook_map: s.hook_songbook_map.clone(),
+        delay_secs: s.hook_delay_secs,
     }
 }
 
@@ -861,7 +983,11 @@ fn set_hook_settings(
     token: Option<String>,
     clear_on_end: bool,
     songbook_map: String,
+    delay_secs: f32,
 ) -> Result<(), String> {
+    if !delay_secs.is_finite() || !(0.0..=15.0).contains(&delay_secs) {
+        return Err("The delay must be between 0 and 15 seconds".into());
+    }
     let url = url.trim().to_string();
     if enabled {
         hook::endpoint(&url)?;
@@ -879,6 +1005,7 @@ fn set_hook_settings(
     s.hook_url = url;
     s.hook_clear_on_end = clear_on_end;
     s.hook_songbook_map = songbook_map;
+    s.hook_delay_secs = delay_secs;
     save_settings(&app, &state.settings)
 }
 
@@ -969,7 +1096,10 @@ fn run_hook_watcher(app: AppHandle) {
         let songs = app.state::<PadSongs>().0.lock().unwrap().clone();
         let Ok(url) = hook::endpoint(&url) else { continue };
         let hook_handle = app.state::<hook::Hook>();
-        for action in tracker.update(&playing, &songs, clear_on_end, std::time::Instant::now()) {
+        let pre = app.state::<PreSent>().0.lock().unwrap().clone();
+        let actions = tracker.update(&playing, &songs, &pre, clear_on_end, std::time::Instant::now());
+        app.state::<PreSent>().0.lock().unwrap().retain(|k| !playing.contains(k));
+        for action in actions {
             let (body, label) = match action {
                 hook::Action::Hymn(mut song) => {
                     song.songbook = hook::map_songbook(&map, &song.songbook);
@@ -1157,6 +1287,8 @@ fn main() {
         .manage(Recorder::new())
         .manage(hook::Hook::new())
         .manage(PadSongs(Mutex::new(Default::default())))
+        .manage(PendingPads(Mutex::new(Default::default())))
+        .manage(PreSent(Mutex::new(Default::default())))
         .manage(LevelJob(Mutex::new(LevelStatus { state: "idle", ..Default::default() })))
         .on_window_event(|window, event| {
             // Closing the app mid-recording still finishes the WAV file properly.
@@ -1185,6 +1317,7 @@ fn main() {
             get_pads,
             load_pad,
             play_pad,
+            get_pending,
             stop_pad,
             stop_all,
             fade_all,

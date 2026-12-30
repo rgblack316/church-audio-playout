@@ -206,15 +206,18 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    /// `playing` = every pad that is playing now; `songs` = song info by pad.
-    pub fn update(&mut self, playing: &HashSet<PadKey>, songs: &HashMap<PadKey, Song>, clear_on_end: bool, now: Instant) -> Vec<Action> {
+    /// `playing` = every pad that is playing now; `songs` = song info by pad; `pre_sent` = pads whose hymn
+    /// was already shown before playback began (still counted as announced, but not sent again).
+    pub fn update(&mut self, playing: &HashSet<PadKey>, songs: &HashMap<PadKey, Song>, pre_sent: &HashSet<PadKey>, clear_on_end: bool, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
         let mut started_song = false;
         let mut started: Vec<PadKey> = playing.difference(&self.prev_playing).copied().collect();
         started.sort();
         for key in started {
             if let Some(song) = songs.get(&key) {
-                out.push(Action::Hymn(song.clone()));
+                if !pre_sent.contains(&key) {
+                    out.push(Action::Hymn(song.clone()));
+                }
                 self.announced.insert(key);
                 started_song = true;
             }
@@ -266,6 +269,16 @@ mod tests {
     }
 
     #[test]
+    fn a_hymn_sent_ahead_is_not_sent_again_but_still_clears_at_the_end() {
+        let songs: HashMap<PadKey, Song> = [((false, 0), song("A"))].into();
+        let mut tr = Tracker::default();
+        let t0 = Instant::now();
+        assert!(tr.update(&set(&[(false, 0)]), &songs, &set(&[(false, 0)]), true, t0).is_empty(), "already shown");
+        assert!(tr.update(&set(&[]), &songs, &set(&[]), true, t0).is_empty());
+        assert_eq!(tr.update(&set(&[]), &songs, &set(&[]), true, t0 + END_GRACE), vec![Action::ClearIfHymn]);
+    }
+
+    #[test]
     fn songbook_names_can_be_mapped() {
         let map = "Hymnal = Baptist Hymnal\n baptist hymnal 2008 = Baptist Hymnal\nbad line";
         assert_eq!(map_songbook(map, "hymnal"), "Baptist Hymnal");
@@ -284,13 +297,13 @@ mod tests {
         let t0 = Instant::now();
         let songs = HashMap::from([((false, 0), song("A")), ((false, 1), song("B"))]);
         let mut tr = Tracker::default();
-        assert!(tr.update(&set(&[]), &songs, true, t0).is_empty());
-        assert_eq!(tr.update(&set(&[(false, 0)]), &songs, true, t0), vec![Action::Hymn(song("A"))]);
-        assert!(tr.update(&set(&[(false, 0)]), &songs, true, t0).is_empty(), "no repeat while playing");
+        assert!(tr.update(&set(&[]), &songs, &set(&[]), true, t0).is_empty());
+        assert_eq!(tr.update(&set(&[(false, 0)]), &songs, &set(&[]), true, t0), vec![Action::Hymn(song("A"))]);
+        assert!(tr.update(&set(&[(false, 0)]), &songs, &set(&[]), true, t0).is_empty(), "no repeat while playing");
         let t1 = t0 + Duration::from_secs(5);
-        assert!(tr.update(&set(&[]), &songs, true, t1).is_empty(), "waits a moment before clearing");
-        assert_eq!(tr.update(&set(&[]), &songs, true, t1 + END_GRACE), vec![Action::ClearIfHymn]);
-        assert!(tr.update(&set(&[]), &songs, true, t1 + END_GRACE * 5).is_empty(), "only once");
+        assert!(tr.update(&set(&[]), &songs, &set(&[]), true, t1).is_empty(), "waits a moment before clearing");
+        assert_eq!(tr.update(&set(&[]), &songs, &set(&[]), true, t1 + END_GRACE), vec![Action::ClearIfHymn]);
+        assert!(tr.update(&set(&[]), &songs, &set(&[]), true, t1 + END_GRACE * 5).is_empty(), "only once");
     }
 
     #[test]
@@ -298,11 +311,11 @@ mod tests {
         let t0 = Instant::now();
         let songs = HashMap::from([((false, 0), song("A")), ((false, 1), song("B"))]);
         let mut tr = Tracker::default();
-        tr.update(&set(&[(false, 0)]), &songs, true, t0);
-        assert!(tr.update(&set(&[]), &songs, true, t0 + Duration::from_secs(1)).is_empty());
-        let acts = tr.update(&set(&[(false, 1)]), &songs, true, t0 + Duration::from_millis(1300));
+        tr.update(&set(&[(false, 0)]), &songs, &set(&[]), true, t0);
+        assert!(tr.update(&set(&[]), &songs, &set(&[]), true, t0 + Duration::from_secs(1)).is_empty());
+        let acts = tr.update(&set(&[(false, 1)]), &songs, &set(&[]), true, t0 + Duration::from_millis(1300));
         assert_eq!(acts, vec![Action::Hymn(song("B"))], "no clear in between");
-        assert!(tr.update(&set(&[(false, 1)]), &songs, true, t0 + Duration::from_secs(3)).is_empty());
+        assert!(tr.update(&set(&[(false, 1)]), &songs, &set(&[]), true, t0 + Duration::from_secs(3)).is_empty());
     }
 
     #[test]
@@ -310,13 +323,13 @@ mod tests {
         let t0 = Instant::now();
         let songs = HashMap::from([((false, 0), song("A")), ((true, 2), song("B"))]);
         let mut tr = Tracker::default();
-        tr.update(&set(&[(false, 0)]), &songs, true, t0);
-        tr.update(&set(&[(false, 0), (true, 2)]), &songs, true, t0);
+        tr.update(&set(&[(false, 0)]), &songs, &set(&[]), true, t0);
+        tr.update(&set(&[(false, 0), (true, 2)]), &songs, &set(&[]), true, t0);
         let t = t0 + Duration::from_secs(10);
-        assert!(tr.update(&set(&[(true, 2)]), &songs, true, t).is_empty());
-        assert!(tr.update(&set(&[(true, 2)]), &songs, true, t + END_GRACE * 2).is_empty());
-        tr.update(&set(&[]), &songs, true, t + END_GRACE * 3);
-        assert_eq!(tr.update(&set(&[]), &songs, true, t + END_GRACE * 5), vec![Action::ClearIfHymn]);
+        assert!(tr.update(&set(&[(true, 2)]), &songs, &set(&[]), true, t).is_empty());
+        assert!(tr.update(&set(&[(true, 2)]), &songs, &set(&[]), true, t + END_GRACE * 2).is_empty());
+        tr.update(&set(&[]), &songs, &set(&[]), true, t + END_GRACE * 3);
+        assert_eq!(tr.update(&set(&[]), &songs, &set(&[]), true, t + END_GRACE * 5), vec![Action::ClearIfHymn]);
     }
 
     #[test]
@@ -324,15 +337,15 @@ mod tests {
         let t0 = Instant::now();
         let mut tr = Tracker::default();
         let none = HashMap::new();
-        assert!(tr.update(&set(&[(false, 3)]), &none, true, t0).is_empty());
-        assert!(tr.update(&set(&[]), &none, true, t0 + Duration::from_secs(9)).is_empty());
-        assert!(tr.update(&set(&[]), &none, true, t0 + Duration::from_secs(20)).is_empty(), "no clear for a non-song");
+        assert!(tr.update(&set(&[(false, 3)]), &none, &set(&[]), true, t0).is_empty());
+        assert!(tr.update(&set(&[]), &none, &set(&[]), true, t0 + Duration::from_secs(9)).is_empty());
+        assert!(tr.update(&set(&[]), &none, &set(&[]), true, t0 + Duration::from_secs(20)).is_empty(), "no clear for a non-song");
 
         let songs = HashMap::from([((false, 0), song("A"))]);
         let mut tr = Tracker::default();
-        tr.update(&set(&[(false, 0)]), &songs, false, t0);
-        tr.update(&set(&[]), &songs, false, t0);
-        assert!(tr.update(&set(&[]), &songs, false, t0 + Duration::from_secs(5)).is_empty(), "clear setting off");
+        tr.update(&set(&[(false, 0)]), &songs, &set(&[]), false, t0);
+        tr.update(&set(&[]), &songs, &set(&[]), false, t0);
+        assert!(tr.update(&set(&[]), &songs, &set(&[]), false, t0 + Duration::from_secs(5)).is_empty(), "clear setting off");
     }
 
     /// A one-request HTTP server: answers with `status` and returns what it was sent.
